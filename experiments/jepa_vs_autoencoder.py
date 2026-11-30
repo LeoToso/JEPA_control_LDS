@@ -138,7 +138,7 @@ _eigvals_z, _eigvecs_z = torch.linalg.eigh(_SIGMA_Z + 1e-4 * torch.eye(_SIGMA_Z.
 SIGMA_Z_INVSQRT = (_eigvecs_z @ torch.diag(_eigvals_z.clamp(min=1e-8).pow(-0.5)) @ _eigvecs_z.T).detach()
 
 
-def train_notes_rankreg(seed, lambda_info=25.0, lambda_white=25.0, lambda_rank=25.0, lambda_orth=25.0,
+def train_notes_rankreg(seed, lambda_info=200.0, lambda_white=1.0, lambda_rank=1.0, lambda_orth=1.0,
                          gamma=0.5, epochs=EPOCHS, log_every=500, log_prefix=""):
     """L = L_pred + lambda_info*R_info + lambda_white*R_white
          + lambda_rank*[hinge floor on G2^T G2 (= B_E^T B_E here, since our
