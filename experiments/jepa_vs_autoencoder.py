@@ -127,6 +127,76 @@ def eval_r2(encoder, G1_matrix):
     return float(r2[0]), float(r2[1])  # r2_at_risk, r2_safe
 
 
+# --- "Notes RankReg" (Loss Landscape Analysis notes, eq. 35/38, Theorem 4.1) ---
+# Precomputed ONCE: second moment of the RAW (unencoded) past covariate, and
+# its inverse square root. These are true constants -- they depend only on
+# the fixed dataset, never on any learnable parameter -- so they're computed
+# outside the training loop, not re-derived every epoch.
+_ZBAR_RAW = Y_PAST_FULL.reshape(Y_PAST_FULL.shape[0], -1)              # (N, L*p), RAW (not encoded)
+_SIGMA_Z = (_ZBAR_RAW.T @ _ZBAR_RAW) / _ZBAR_RAW.shape[0]
+_eigvals_z, _eigvecs_z = torch.linalg.eigh(_SIGMA_Z + 1e-4 * torch.eye(_SIGMA_Z.shape[0]))
+SIGMA_Z_INVSQRT = (_eigvecs_z @ torch.diag(_eigvals_z.clamp(min=1e-8).pow(-0.5)) @ _eigvecs_z.T).detach()
+
+
+def train_notes_rankreg(seed, lambda_info=25.0, lambda_white=25.0, lambda_rank=25.0, lambda_orth=25.0,
+                         gamma=0.5, epochs=EPOCHS, log_every=500, log_prefix=""):
+    """L = L_pred + lambda_info*R_info + lambda_white*R_white
+         + lambda_rank*[hinge floor on G2^T G2 (= B_E^T B_E here, since our
+           G2 already outputs directly in embedded space)]
+         + lambda_orth*||E E^T - I_d||_F^2
+
+    R_info decorrelates the prediction RESIDUAL from the RAW, UNENCODED past
+    covariate (not the encoded one) -- this is the fix for the exact failure
+    the notes' counterexamples demonstrate: when both the prediction target
+    AND the past covariate are encoded, a direction E discards vanishes from
+    BOTH sides simultaneously, so the prediction loss can never detect the
+    collapse. Checking against the raw history closes that loophole.
+
+    R_white pins the REALIZED bottleneck state's own empirical second moment
+    to exactly I_n (not a free parameter-matrix floor like our earlier
+    RankReg attempts) -- a dimension the data doesn't actually use can't
+    fake this.
+
+    No SIGReg here at all -- this formulation replaces it entirely."""
+    torch.manual_seed(seed)
+    encoder = LinearEncoder(OBS_MODEL.p, LATENT_DIM, bias=False)
+    predictor = LatentPredictor(LATENT_DIM, L, H, BOTTLENECK_DIM)
+    opt = torch.optim.Adam(list(encoder.parameters()) + list(predictor.parameters()), lr=1e-2)
+    I_n = torch.eye(BOTTLENECK_DIM)
+    I_d = torch.eye(LATENT_DIM)
+    N = Y_PAST_FULL.shape[0]
+    for epoch in range(epochs):
+        opt.zero_grad()
+        z_past = encode_window(encoder, Y_PAST_FULL)
+        z_future_true = encode_window(encoder, Y_FUTURE_FULL)
+        z_hat_future, h = predictor(z_past)
+        loss_pred = ((z_hat_future - z_future_true) ** 2).sum(dim=-1).mean()
+
+        r_t = (z_future_true - z_hat_future).reshape(N, -1)          # residual, embedded space
+        M_rz = (r_t.T @ _ZBAR_RAW) / N                                # (H*d, L*p)
+        loss_info = (M_rz @ SIGMA_Z_INVSQRT).pow(2).sum()
+
+        loss_white = ((h.T @ h) / N - I_n).pow(2).sum()
+
+        G2 = predictor.G2.weight
+        eig2 = torch.linalg.eigvalsh(G2.T @ G2)
+        loss_rank = torch.relu(gamma ** 2 - eig2).sum()
+
+        E = encoder.linear.weight
+        loss_orth = ((E @ E.T - I_d) ** 2).sum()
+
+        loss = (loss_pred + lambda_info * loss_info + lambda_white * loss_white
+                + lambda_rank * loss_rank + lambda_orth * loss_orth)
+        loss.backward()
+        opt.step()
+        if log_every and (epoch % log_every == 0 or epoch == epochs - 1):
+            r2_u, r2_s = eval_r2(encoder, predictor.g1_matrix())
+            print(f"{log_prefix}epoch={epoch}  loss_pred={loss_pred.item():.5f}  loss_info={loss_info.item():.5f}  "
+                  f"loss_white={loss_white.item():.5f}  loss_rank={loss_rank.item():.5f}  loss_orth={loss_orth.item():.5f}  "
+                  f"R2(at-risk)={r2_u:.4f}  R2(safe)={r2_s:.4f}  mean_R2={0.5*(r2_u+r2_s):.4f}", flush=True)
+    return encoder, predictor.g1_matrix()
+
+
 def train_standard_jepa(seed, epochs=EPOCHS, log_every=500, log_prefix=""):
     """L = L_pred + 25*L_SIGReg, random init."""
     torch.manual_seed(seed)
@@ -177,7 +247,7 @@ def train_pure_autoencoder(seed, bottleneck_dim=BOTTLENECK_DIM, epochs=EPOCHS, l
     return encoder, G1.weight.detach().cpu().numpy()
 
 
-def train_state_autoencoder(seed, bottleneck_dim=BOTTLENECK_DIM, epochs=EPOCHS, log_every=500, log_prefix=""):
+def train_proprioceptive_autoencoder(seed, bottleneck_dim=BOTTLENECK_DIM, epochs=EPOCHS, log_every=500, log_prefix=""):
     """Same encoder+G1 pipeline, but the decoder reconstructs the TRUE STATE
     window (X_PAST_FULL, clean/low-noise proprioceptive info) instead of the
     raw noisy observation window Y_PAST_FULL -- an oracle-ish comparison
@@ -207,13 +277,13 @@ def train_state_autoencoder(seed, bottleneck_dim=BOTTLENECK_DIM, epochs=EPOCHS, 
 
 
 if __name__ == "__main__":
-    print(f"Standard JEPA vs Pure Autoencoder (observation) vs State Autoencoder, passive system, random init, "
+    print(f"Standard JEPA vs Proprioceptive Autoencoder vs Notes RankReg, passive system, random init, "
           f"full-batch, {EPOCHS} epochs, {N_SEEDS} seeds, sigma_stable={SIGMA_STABLE}", flush=True)
 
     for label, train_fn in [
         ("Standard JEPA", train_standard_jepa),
-        ("Pure Autoencoder (obs)", train_pure_autoencoder),
-        ("State Autoencoder", train_state_autoencoder),
+        ("Proprioceptive Autoencoder", train_proprioceptive_autoencoder),
+        ("Notes RankReg", train_notes_rankreg),
     ]:
         ru_vals, rs_vals = [], []
         for seed in range(N_SEEDS):
