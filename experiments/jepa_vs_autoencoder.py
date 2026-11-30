@@ -19,7 +19,7 @@ L, H = 4, 4
 LATENT_DIM = 2
 BOTTLENECK_DIM = 2
 EPOCHS = 8000
-N_SEEDS = 2
+N_SEEDS = 1
 
 # PASSIVE system (no actions) -- the original setting, before the later
 # action-conditioned detour. Fully observable (rank(C)=2): both modes are
