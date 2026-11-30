@@ -277,14 +277,23 @@ def train_proprioceptive_autoencoder(seed, bottleneck_dim=BOTTLENECK_DIM, epochs
 
 
 if __name__ == "__main__":
+    import argparse
+
+    ALL_CONFIGS = {
+        "jepa": ("Standard JEPA", train_standard_jepa),
+        "autoencoder": ("Proprioceptive Autoencoder", train_proprioceptive_autoencoder),
+        "rankreg": ("Notes RankReg", train_notes_rankreg),
+    }
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", choices=list(ALL_CONFIGS) + ["all"], default="all",
+                         help="Which config to run: jepa, autoencoder, rankreg, or all (default).")
+    args = parser.parse_args()
+    configs = list(ALL_CONFIGS.values()) if args.config == "all" else [ALL_CONFIGS[args.config]]
+
     print(f"Standard JEPA vs Proprioceptive Autoencoder vs Notes RankReg, passive system, random init, "
           f"full-batch, {EPOCHS} epochs, {N_SEEDS} seeds, sigma_stable={SIGMA_STABLE}", flush=True)
 
-    for label, train_fn in [
-        ("Standard JEPA", train_standard_jepa),
-        ("Proprioceptive Autoencoder", train_proprioceptive_autoencoder),
-        ("Notes RankReg", train_notes_rankreg),
-    ]:
+    for label, train_fn in configs:
         ru_vals, rs_vals = [], []
         for seed in range(N_SEEDS):
             encoder, G1_matrix = train_fn(seed, log_prefix=f"  [{label} seed={seed}] ")
