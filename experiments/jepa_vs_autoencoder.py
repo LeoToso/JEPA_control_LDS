@@ -141,8 +141,8 @@ SIGMA_Z_INVSQRT = (_eigvecs_z @ torch.diag(_eigvals_z.clamp(min=1e-8).pow(-0.5))
 def train_notes_rankreg(seed, lambda_info=200.0, lambda_white=200.0, lambda_rank=1.0, lambda_orth=1.0,
                          gamma=0.5, epochs=EPOCHS, log_every=500, log_prefix=""):
     """L = L_pred + lambda_info*R_info + lambda_white*R_white
-         + lambda_rank*[hinge floor on G2^T G2 (= B_E^T B_E here, since our
-           G2 already outputs directly in embedded space)]
+         + lambda_rank*||G2^T G2 - gamma^2 I||_F^2 (= B_E^T B_E here, since
+           our G2 already outputs directly in embedded space)
          + lambda_orth*||E E^T - I_d||_F^2
 
     R_info decorrelates the prediction RESIDUAL from the RAW, UNENCODED past
@@ -179,8 +179,7 @@ def train_notes_rankreg(seed, lambda_info=200.0, lambda_white=200.0, lambda_rank
         loss_white = ((h.T @ h) / N - I_n).pow(2).sum()
 
         G2 = predictor.G2.weight
-        eig2 = torch.linalg.eigvalsh(G2.T @ G2)
-        loss_rank = torch.relu(gamma ** 2 - eig2).sum()
+        loss_rank = ((G2.T @ G2 - gamma ** 2 * I_n) ** 2).sum()
 
         E = encoder.linear.weight
         loss_orth = ((E @ E.T - I_d) ** 2).sum()
@@ -223,8 +222,7 @@ def train_notes_rankreg_sigreg(seed, lambda_info=200.0, lambda_white=200.0, lamb
         loss_white = ((h.T @ h) / N - I_n).pow(2).sum()
 
         G2 = predictor.G2.weight
-        eig2 = torch.linalg.eigvalsh(G2.T @ G2)
-        loss_rank = torch.relu(gamma ** 2 - eig2).sum()
+        loss_rank = ((G2.T @ G2 - gamma ** 2 * I_n) ** 2).sum()
 
         z_all = torch.cat([z_past.reshape(-1, LATENT_DIM), z_future_true.reshape(-1, LATENT_DIM)], dim=0)
         loss_sig = sigreg_loss_pinned(z_all, n_directions=16)
