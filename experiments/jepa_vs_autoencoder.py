@@ -197,12 +197,19 @@ def train_notes_rankreg(seed, lambda_info=200.0, lambda_white=200.0, lambda_rank
     return encoder, predictor.g1_matrix()
 
 
-def train_notes_rankreg_sigreg(seed, lambda_info=200.0, lambda_white=200.0, lambda_rank=1.0, lambda_sig=25.0,
+def train_notes_rankreg_sigreg(seed, lambda_rankreg=200.0, lambda_sig=25.0,
                                 gamma=0.5, epochs=EPOCHS, log_every=500, log_prefix=""):
-    """Same as train_notes_rankreg, but R_orth (||E E^T - I_d||_F^2) is
-    REPLACED by SIGReg on z_all (past+future embeddings) -- everything else
-    (R_info against the raw past, R_white on the realized bottleneck state,
-    the G2 rank floor) is unchanged."""
+    """RankReg := R_info + R_white + R_rank, combined into ONE regularizer
+    with a SINGLE shared weight lambda_rankreg (not three separate weights
+    as before). R_orth is replaced by SIGReg on z_all, as before.
+
+      L = L_pred + lambda_rankreg*(R_info + R_white + R_rank) + lambda_sig*SIGReg
+
+    R_info decorrelates the prediction residual from the RAW, unencoded
+    past covariate; R_white pins the realized bottleneck state's empirical
+    second moment to exactly I_n; R_rank is the hinge floor on G2^T G2
+    (= B_E^T B_E here, since our G2 already outputs directly in embedded
+    space)."""
     torch.manual_seed(seed)
     encoder = LinearEncoder(OBS_MODEL.p, LATENT_DIM, bias=False)
     predictor = LatentPredictor(LATENT_DIM, L, H, BOTTLENECK_DIM)
@@ -226,17 +233,19 @@ def train_notes_rankreg_sigreg(seed, lambda_info=200.0, lambda_white=200.0, lamb
         eig2 = torch.linalg.eigvalsh(G2.T @ G2)
         loss_rank = torch.relu(gamma ** 2 - eig2).sum()
 
+        loss_rankreg = loss_info + loss_white + loss_rank
+
         z_all = torch.cat([z_past.reshape(-1, LATENT_DIM), z_future_true.reshape(-1, LATENT_DIM)], dim=0)
         loss_sig = sigreg_loss_pinned(z_all, n_directions=16)
 
-        loss = (loss_pred + lambda_info * loss_info + lambda_white * loss_white
-                + lambda_rank * loss_rank + lambda_sig * loss_sig)
+        loss = loss_pred + lambda_rankreg * loss_rankreg + lambda_sig * loss_sig
         loss.backward()
         opt.step()
         if log_every and (epoch % log_every == 0 or epoch == epochs - 1):
             r2_u, r2_s = eval_r2(encoder, predictor.g1_matrix())
-            print(f"{log_prefix}epoch={epoch}  loss_pred={loss_pred.item():.5f}  loss_info={loss_info.item():.5f}  "
-                  f"loss_white={loss_white.item():.5f}  loss_rank={loss_rank.item():.5f}  loss_sig={loss_sig.item():.5f}  "
+            print(f"{log_prefix}epoch={epoch}  loss_pred={loss_pred.item():.5f}  loss_rankreg={loss_rankreg.item():.5f}  "
+                  f"(info={loss_info.item():.5f} white={loss_white.item():.5f} rank={loss_rank.item():.5f})  "
+                  f"loss_sig={loss_sig.item():.5f}  "
                   f"R2(at-risk)={r2_u:.4f}  R2(safe)={r2_s:.4f}  mean_R2={0.5*(r2_u+r2_s):.4f}", flush=True)
     return encoder, predictor.g1_matrix()
 
