@@ -197,13 +197,14 @@ def train_notes_rankreg(seed, lambda_info=200.0, lambda_white=200.0, lambda_rank
     return encoder, predictor.g1_matrix()
 
 
-def train_notes_rankreg_sigreg(seed, lambda_rankreg=200.0, lambda_sig=25.0,
+def train_notes_rankreg_sigreg(seed, lambda_rankreg=200.0, lambda_rank=1.0, lambda_sig=25.0,
                                 gamma=0.5, epochs=EPOCHS, log_every=500, log_prefix=""):
-    """RankReg := R_info + R_white + R_rank, combined into ONE regularizer
-    with a SINGLE shared weight lambda_rankreg (not three separate weights
-    as before). R_orth is replaced by SIGReg on z_all, as before.
+    """RankReg := R_info + R_white, combined under ONE shared weight
+    lambda_rankreg; R_rank keeps its OWN separate weight lambda_rank (back
+    to 1, as it was before combining). R_orth is replaced by SIGReg on
+    z_all, as before.
 
-      L = L_pred + lambda_rankreg*(R_info + R_white + R_rank) + lambda_sig*SIGReg
+      L = L_pred + lambda_rankreg*(R_info + R_white) + lambda_rank*R_rank + lambda_sig*SIGReg
 
     R_info decorrelates the prediction residual from the RAW, unencoded
     past covariate; R_white pins the realized bottleneck state's empirical
@@ -233,12 +234,12 @@ def train_notes_rankreg_sigreg(seed, lambda_rankreg=200.0, lambda_sig=25.0,
         eig2 = torch.linalg.eigvalsh(G2.T @ G2)
         loss_rank = torch.relu(gamma ** 2 - eig2).sum()
 
-        loss_rankreg = loss_info + loss_white + loss_rank
+        loss_rankreg = loss_info + loss_white
 
         z_all = torch.cat([z_past.reshape(-1, LATENT_DIM), z_future_true.reshape(-1, LATENT_DIM)], dim=0)
         loss_sig = sigreg_loss_pinned(z_all, n_directions=16)
 
-        loss = loss_pred + lambda_rankreg * loss_rankreg + lambda_sig * loss_sig
+        loss = loss_pred + lambda_rankreg * loss_rankreg + lambda_rank * loss_rank + lambda_sig * loss_sig
         loss.backward()
         opt.step()
         if log_every and (epoch % log_every == 0 or epoch == epochs - 1):
