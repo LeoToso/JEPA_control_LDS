@@ -197,6 +197,50 @@ def train_notes_rankreg(seed, lambda_info=200.0, lambda_white=200.0, lambda_rank
     return encoder, predictor.g1_matrix()
 
 
+def train_notes_rankreg_sigreg(seed, lambda_info=200.0, lambda_white=200.0, lambda_rank=1.0, lambda_sig=25.0,
+                                gamma=0.5, epochs=EPOCHS, log_every=500, log_prefix=""):
+    """Same as train_notes_rankreg, but R_orth (||E E^T - I_d||_F^2) is
+    REPLACED by SIGReg on z_all (past+future embeddings) -- everything else
+    (R_info against the raw past, R_white on the realized bottleneck state,
+    the G2 rank floor) is unchanged."""
+    torch.manual_seed(seed)
+    encoder = LinearEncoder(OBS_MODEL.p, LATENT_DIM, bias=False)
+    predictor = LatentPredictor(LATENT_DIM, L, H, BOTTLENECK_DIM)
+    opt = torch.optim.Adam(list(encoder.parameters()) + list(predictor.parameters()), lr=1e-2)
+    I_n = torch.eye(BOTTLENECK_DIM)
+    N = Y_PAST_FULL.shape[0]
+    for epoch in range(epochs):
+        opt.zero_grad()
+        z_past = encode_window(encoder, Y_PAST_FULL)
+        z_future_true = encode_window(encoder, Y_FUTURE_FULL)
+        z_hat_future, h = predictor(z_past)
+        loss_pred = ((z_hat_future - z_future_true) ** 2).sum(dim=-1).mean()
+
+        r_t = (z_future_true - z_hat_future).reshape(N, -1)
+        M_rz = (r_t.T @ _ZBAR_RAW) / N
+        loss_info = (M_rz @ SIGMA_Z_INVSQRT).pow(2).sum()
+
+        loss_white = ((h.T @ h) / N - I_n).pow(2).sum()
+
+        G2 = predictor.G2.weight
+        eig2 = torch.linalg.eigvalsh(G2.T @ G2)
+        loss_rank = torch.relu(gamma ** 2 - eig2).sum()
+
+        z_all = torch.cat([z_past.reshape(-1, LATENT_DIM), z_future_true.reshape(-1, LATENT_DIM)], dim=0)
+        loss_sig = sigreg_loss_pinned(z_all, n_directions=16)
+
+        loss = (loss_pred + lambda_info * loss_info + lambda_white * loss_white
+                + lambda_rank * loss_rank + lambda_sig * loss_sig)
+        loss.backward()
+        opt.step()
+        if log_every and (epoch % log_every == 0 or epoch == epochs - 1):
+            r2_u, r2_s = eval_r2(encoder, predictor.g1_matrix())
+            print(f"{log_prefix}epoch={epoch}  loss_pred={loss_pred.item():.5f}  loss_info={loss_info.item():.5f}  "
+                  f"loss_white={loss_white.item():.5f}  loss_rank={loss_rank.item():.5f}  loss_sig={loss_sig.item():.5f}  "
+                  f"R2(at-risk)={r2_u:.4f}  R2(safe)={r2_s:.4f}  mean_R2={0.5*(r2_u+r2_s):.4f}", flush=True)
+    return encoder, predictor.g1_matrix()
+
+
 def train_standard_jepa(seed, epochs=EPOCHS, log_every=500, log_prefix=""):
     """L = L_pred + 25*L_SIGReg, random init."""
     torch.manual_seed(seed)
@@ -283,6 +327,7 @@ if __name__ == "__main__":
         "jepa": ("Standard JEPA", train_standard_jepa),
         "autoencoder": ("Proprioceptive Autoencoder", train_proprioceptive_autoencoder),
         "rankreg": ("Notes RankReg", train_notes_rankreg),
+        "rankreg-sigreg": ("Notes RankReg (SIGReg instead of R_orth)", train_notes_rankreg_sigreg),
     }
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", choices=list(ALL_CONFIGS) + ["all"], default="all",
