@@ -197,7 +197,7 @@ def train_notes_rankreg(seed, lambda_info=200.0, lambda_white=200.0, lambda_rank
     return encoder, predictor.g1_matrix()
 
 
-def train_notes_rankreg_sigreg(seed, lambda_rankreg=200.0, lambda_rank=1.0, lambda_sig=25.0,
+def train_notes_rankreg_sigreg(seed, lambda_rankreg=200.0, lambda_rank=1.0, lambda_sig=0.0,
                                 gamma=0.5, epochs=EPOCHS, log_every=500, log_prefix=""):
     """RankReg := R_info + R_white, combined under ONE shared weight
     lambda_rankreg; R_rank keeps its OWN separate weight lambda_rank (back
