@@ -373,23 +373,17 @@ if __name__ == "__main__":
           f"Standard JEPA vs Notes RankReg vs Proprioceptive Autoencoder, {EPOCHS} epochs, {N_SEEDS} seeds. "
           f"Theory predicts Standard JEPA collapses to TOTAL information loss (R2 -> 0 on BOTH modes), "
           f"while RankReg and the Autoencoder both fully preserve observability (R2 -> 1 on both modes). "
-          f"Primary metric is R2 vs x_hat^(L) := E[x_t|Y-] (the paper's own probing target, matches its "
-          f"Table 1 exactly); R2_raw vs the raw noisy state x_t is also reported for reference, but is "
-          f"capped below 1 by irreducible measurement noise even for a perfect encoder.",
+          f"Metric is R2 vs x_hat^(L) := E[x_t|Y-] (the paper's own probing target, matches its "
+          f"Table 1 exactly).",
           flush=True)
     for label, train_fn in configs:
-        r1_vals, r2_vals, raw1_vals, raw2_vals = [], [], [], []
+        r1_vals, r2_vals = [], []
         for seed in range(N_SEEDS):
             encoder, G1_matrix = train_fn(seed, log_prefix=f"  [{label} seed={seed}] ")
             r2_1, r2_2 = eval_r2(encoder, G1_matrix)
-            raw1, raw2 = eval_r2_raw(encoder, G1_matrix)
             r1_vals.append(r2_1); r2_vals.append(r2_2)
-            raw1_vals.append(raw1); raw2_vals.append(raw2)
             print(f"  {label}  seed={seed}  R2(a-mode)={r2_1:.4f}  R2(-a-mode)={r2_2:.4f}  "
-                  f"mean_R2={0.5*(r2_1+r2_2):.4f}  |  R2_raw(a-mode)={raw1:.4f}  R2_raw(-a-mode)={raw2:.4f}",
-                  flush=True)
+                  f"mean_R2={0.5*(r2_1+r2_2):.4f}", flush=True)
         m1, m2 = np.mean(r1_vals), np.mean(r2_vals)
-        mr1, mr2 = np.mean(raw1_vals), np.mean(raw2_vals)
-        print(f"{label}: MEAN R2(a-mode)={m1:.4f}  R2(-a-mode)={m2:.4f}  mean_R2={0.5*(m1+m2):.4f}  |  "
-              f"MEAN R2_raw(a-mode)={mr1:.4f}  R2_raw(-a-mode)={mr2:.4f}", flush=True)
+        print(f"{label}: MEAN R2(a-mode)={m1:.4f}  R2(-a-mode)={m2:.4f}  mean_R2={0.5*(m1+m2):.4f}", flush=True)
     print("DONE", flush=True)
