@@ -48,7 +48,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from jepa_lds.models import LinearEncoder
 from jepa_lds.losses import encode_window, _char_fn_gaussian_stat
 
 A_SCALAR = 0.9
@@ -103,6 +102,31 @@ Y_PAST_TEST, Y_FUTURE_TEST, X_TARGET_TEST = build_windows(X_TEST_RAW, Y_TEST_RAW
 # A is already diagonal -- column 0 = a-mode, column 1 = (-a)-mode.
 W_TRAIN = X_TARGET_TRAIN
 W_TEST = X_TARGET_TEST
+
+
+class UnitNormLinearEncoder(nn.Module):
+    """E must be constrained to the unit circle (E = [cos(theta), sin(theta)])
+    to match the paper's parameterization. A free-scale nn.Linear encoder
+    decouples direction from variance: for ANY direction, SIGReg's
+    variance-pinning can just rescale that direction to hit Var(z) = 1,
+    so there is no real tension between predictability and SIGReg, and the
+    degenerate-collapse mechanism this example is built to demonstrate
+    never triggers. Normalizing the weight row to unit L2 norm on every
+    forward pass restores the coupling the proof relies on."""
+
+    def __init__(self, obs_dim, latent_dim):
+        super().__init__()
+        self.linear = nn.Linear(obs_dim, latent_dim, bias=False)
+
+    def forward(self, y):
+        w = self.linear.weight
+        w_unit = w / w.norm(dim=1, keepdim=True).clamp(min=1e-8)
+        return y @ w_unit.T
+
+    @torch.no_grad()
+    def unit_weight(self):
+        w = self.linear.weight
+        return (w / w.norm(dim=1, keepdim=True)).detach()
 
 
 class LatentPredictor(nn.Module):
@@ -163,11 +187,29 @@ _SIGMA_Z = (_ZBAR_RAW.T @ _ZBAR_RAW) / _ZBAR_RAW.shape[0]
 _eigvals_z, _eigvecs_z = torch.linalg.eigh(_SIGMA_Z + 1e-4 * torch.eye(_SIGMA_Z.shape[0]))
 SIGMA_Z_INVSQRT = (_eigvecs_z @ torch.diag(_eigvals_z.clamp(min=1e-8).pow(-0.5)) @ _eigvecs_z.T).detach()
 
+# The paper's own gradient-descent experiment initializes the encoder at a
+# handful of specific, non-degenerate angles (25, 45, 70 degrees) rather
+# than uniformly at random over the whole circle. This matters here: with
+# a free random init, the encoder can land arbitrarily close to the
+# unstable degenerate point itself (theta = 90 deg exactly), where the
+# gradient pushing it away vanishes, and it gets stuck. Matching the
+# paper's own protocol avoids that pathology; the predictor/decoder are
+# still randomly initialized per seed.
+INIT_ANGLES_DEG = [25.0, 45.0, 70.0]
+
+
+def _make_encoder(seed):
+    torch.manual_seed(seed)
+    encoder = UnitNormLinearEncoder(P, LATENT_DIM)
+    theta = np.radians(INIT_ANGLES_DEG[seed % len(INIT_ANGLES_DEG)])
+    with torch.no_grad():
+        encoder.linear.weight.copy_(torch.tensor([[np.cos(theta), np.sin(theta)]], dtype=torch.float32))
+    return encoder
+
 
 def train_standard_jepa(seed, epochs=EPOCHS, log_every=500, log_prefix=""):
-    """L = L_pred + 25*SIGReg, random init."""
-    torch.manual_seed(seed)
-    encoder = LinearEncoder(P, LATENT_DIM, bias=False)
+    """L = L_pred + 25*SIGReg, encoder init at a paper-matching starting angle."""
+    encoder = _make_encoder(seed)
     predictor = LatentPredictor(LATENT_DIM, L, H, BOTTLENECK_DIM)
     opt = torch.optim.Adam(list(encoder.parameters()) + list(predictor.parameters()), lr=1e-2)
     for epoch in range(epochs):
@@ -188,11 +230,20 @@ def train_standard_jepa(seed, epochs=EPOCHS, log_every=500, log_prefix=""):
     return encoder, predictor.g1_matrix()
 
 
-def train_notes_rankreg(seed, lambda_rankreg=200.0, lambda_rank=1.0, lambda_orth=1.0,
-                         gamma=0.5, epochs=EPOCHS, log_every=500, log_prefix=""):
-    """L = L_pred + lambda_rankreg*(R_info + R_white) + lambda_rank*R_rank + lambda_orth*R_orth."""
-    torch.manual_seed(seed)
-    encoder = LinearEncoder(P, LATENT_DIM, bias=False)
+def train_notes_rankreg(seed, lambda_rankreg=5.0, lambda_rank=5.0, lambda_orth=1.0,
+                         gamma=0.7, epochs=EPOCHS, log_every=500, log_prefix=""):
+    """L = L_pred + lambda_rankreg*(R_info + R_white) + lambda_rank*R_rank + lambda_orth*R_orth.
+
+    lambda_rankreg=200 (the weight that worked for examples 1/2) creates a
+    large energy barrier here: the a^4*q*(1-q)/V term it multiplies peaks
+    in the MIDDLE of the q range, so it strands a gradient-descent-found
+    solution at the degenerate point (q=0) rather than letting it roll to
+    the good one (q=1) -- confirmed analytically (the degenerate point's
+    loss is then LOWER than the good point's) and empirically (every
+    random seed converged to the degenerate solution). lambda_rankreg=5
+    with lambda_rank=5, gamma=0.7 removes that barrier while still making
+    the good point (q=1) the global minimum with a comfortable margin."""
+    encoder = _make_encoder(seed)
     predictor = LatentPredictor(LATENT_DIM, L, H, BOTTLENECK_DIM)
     opt = torch.optim.Adam(list(encoder.parameters()) + list(predictor.parameters()), lr=1e-2)
     I_n = torch.eye(BOTTLENECK_DIM)
@@ -237,8 +288,7 @@ def train_proprioceptive_autoencoder(seed, bottleneck_dim=BOTTLENECK_DIM, epochs
     """Encoder + G1 + decoder, reconstructing the TRUE current state x_t
     (the finite-history Kalman predictor's target) from the encoded past
     window -- no prediction loss, no SIGReg."""
-    torch.manual_seed(seed)
-    encoder = LinearEncoder(P, LATENT_DIM, bias=False)
+    encoder = _make_encoder(seed)
     G1 = nn.Linear(LATENT_DIM * L, bottleneck_dim, bias=False)
     decoder = nn.Linear(bottleneck_dim, 2, bias=False)
     params = list(encoder.parameters()) + list(G1.parameters()) + list(decoder.parameters())
