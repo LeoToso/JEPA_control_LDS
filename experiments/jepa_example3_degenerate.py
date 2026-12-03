@@ -43,6 +43,16 @@ parameterization: LATENT_DIM=1 and BOTTLENECK_DIM=2 make the predictor's
 G2 matrix exactly the paper's 2x2 B_E, so R_rank's hinge sum over its two
 eigenvalues matches R_r = sum_{j=1}^2 [gamma^2 - lambda_j(B_E^T B_E)]_+
 exactly.
+
+The primary reported metric, eval_r2(), probes x_hat_t^(L) := E[x_t | Y-]
+(the finite-history Kalman predictor), matching the paper's own Table 1
+probing target exactly -- this is what can reach literal R2 = 1 for a
+method that preserves everything recoverable from the raw past window.
+A secondary metric, eval_r2_raw(), probes the raw noisy state x_t
+instead; it is capped below 1 even for a perfect encoder, by the
+irreducible measurement-noise floor (the best any estimator can do from
+a finite raw history is recover x_hat_t^(L) itself, whose own variance
+is only a fraction of Var(x_t)).
 """
 import numpy as np
 import torch
@@ -171,7 +181,13 @@ def bottleneck_states(encoder, G1_matrix, y_past):
     return z_flat @ G1_matrix.T
 
 
-def eval_r2(encoder, G1_matrix):
+def eval_r2_raw(encoder, G1_matrix):
+    """R2 of the bottleneck state regressed against the RAW, noisy state
+    x_t. Capped below 1 even for a perfect encoder, by the irreducible
+    measurement-noise floor: the best any estimator can do from a finite
+    raw-observation history is recover x_hat_t^(L) := E[x_t | Y-], whose
+    own variance is only a fraction of Var(x_t). Kept as a secondary,
+    diagnostic metric."""
     state_train = bottleneck_states(encoder, G1_matrix, Y_PAST_FULL)
     state_test = bottleneck_states(encoder, G1_matrix, Y_PAST_TEST)
     S_hat, *_ = np.linalg.lstsq(state_train, W_TRAIN, rcond=None)
@@ -186,6 +202,37 @@ _ZBAR_RAW = Y_PAST_FULL.reshape(Y_PAST_FULL.shape[0], -1)
 _SIGMA_Z = (_ZBAR_RAW.T @ _ZBAR_RAW) / _ZBAR_RAW.shape[0]
 _eigvals_z, _eigvecs_z = torch.linalg.eigh(_SIGMA_Z + 1e-4 * torch.eye(_SIGMA_Z.shape[0]))
 SIGMA_Z_INVSQRT = (_eigvecs_z @ torch.diag(_eigvals_z.clamp(min=1e-8).pow(-0.5)) @ _eigvecs_z.T).detach()
+
+# x_hat_t^(L) := E[x_t | Y-], the finite-history Kalman predictor -- the
+# quantity the paper actually probes in its own Table 1 (not the raw,
+# noisy x_t, which no estimator built from Y- alone can ever fully
+# recover). For this stationary linear-Gaussian system, the linear MMSE
+# estimator of x_t from the raw past window Y- IS this Kalman predictor,
+# so fitting it by ordinary least squares on a large sample converges to
+# it. R2 against this target can reach exactly 1 for a method that
+# preserves everything recoverable from Y-, unlike R2 against raw x_t
+# (eval_r2_raw above), which is capped by the irreducible noise floor.
+_Y_RAW_TRAIN_NP = Y_PAST_FULL.reshape(Y_PAST_FULL.shape[0], -1).numpy()
+_Y_RAW_TEST_NP = Y_PAST_TEST.reshape(Y_PAST_TEST.shape[0], -1).numpy()
+_KHAT, *_ = np.linalg.lstsq(_Y_RAW_TRAIN_NP, X_TARGET_TRAIN, rcond=None)
+X_HAT_TRAIN = _Y_RAW_TRAIN_NP @ _KHAT
+X_HAT_TEST = _Y_RAW_TEST_NP @ _KHAT
+
+
+def eval_r2(encoder, G1_matrix):
+    """R2 of the bottleneck state regressed against x_hat_t^(L) (the
+    finite-history Kalman predictor). This is the PRIMARY metric: it
+    matches the paper's own Table 1 probing target, and can reach exactly
+    1 for a method that preserves all recoverable information."""
+    state_train = bottleneck_states(encoder, G1_matrix, Y_PAST_FULL)
+    state_test = bottleneck_states(encoder, G1_matrix, Y_PAST_TEST)
+    S_hat, *_ = np.linalg.lstsq(state_train, X_HAT_TRAIN, rcond=None)
+    pred_test = state_test @ S_hat
+    ss_res = ((X_HAT_TEST - pred_test) ** 2).sum(axis=0)
+    ss_tot = ((X_HAT_TEST - X_HAT_TEST.mean(axis=0, keepdims=True)) ** 2).sum(axis=0)
+    r2 = 1.0 - ss_res / ss_tot
+    return float(r2[0]), float(r2[1])  # R2(a-mode), R2(-a-mode), vs x_hat^(L)
+
 
 # The paper's own gradient-descent experiment initializes the encoder at a
 # handful of specific, non-degenerate angles (25, 45, 70 degrees) rather
@@ -325,16 +372,24 @@ if __name__ == "__main__":
     print(f"Degenerate example 3 (a={A_SCALAR}, C rank-1, heteroscedastic Sigma_v=diag(2,1)): "
           f"Standard JEPA vs Notes RankReg vs Proprioceptive Autoencoder, {EPOCHS} epochs, {N_SEEDS} seeds. "
           f"Theory predicts Standard JEPA collapses to TOTAL information loss (R2 -> 0 on BOTH modes), "
-          f"while RankReg and the Autoencoder both fully preserve observability (R2 -> 1 on both modes).",
+          f"while RankReg and the Autoencoder both fully preserve observability (R2 -> 1 on both modes). "
+          f"Primary metric is R2 vs x_hat^(L) := E[x_t|Y-] (the paper's own probing target, matches its "
+          f"Table 1 exactly); R2_raw vs the raw noisy state x_t is also reported for reference, but is "
+          f"capped below 1 by irreducible measurement noise even for a perfect encoder.",
           flush=True)
     for label, train_fn in configs:
-        r1_vals, r2_vals = [], []
+        r1_vals, r2_vals, raw1_vals, raw2_vals = [], [], [], []
         for seed in range(N_SEEDS):
             encoder, G1_matrix = train_fn(seed, log_prefix=f"  [{label} seed={seed}] ")
             r2_1, r2_2 = eval_r2(encoder, G1_matrix)
+            raw1, raw2 = eval_r2_raw(encoder, G1_matrix)
             r1_vals.append(r2_1); r2_vals.append(r2_2)
+            raw1_vals.append(raw1); raw2_vals.append(raw2)
             print(f"  {label}  seed={seed}  R2(a-mode)={r2_1:.4f}  R2(-a-mode)={r2_2:.4f}  "
-                  f"mean_R2={0.5*(r2_1+r2_2):.4f}", flush=True)
+                  f"mean_R2={0.5*(r2_1+r2_2):.4f}  |  R2_raw(a-mode)={raw1:.4f}  R2_raw(-a-mode)={raw2:.4f}",
+                  flush=True)
         m1, m2 = np.mean(r1_vals), np.mean(r2_vals)
-        print(f"{label}: MEAN R2(a-mode)={m1:.4f}  R2(-a-mode)={m2:.4f}  mean_R2={0.5*(m1+m2):.4f}", flush=True)
+        mr1, mr2 = np.mean(raw1_vals), np.mean(raw2_vals)
+        print(f"{label}: MEAN R2(a-mode)={m1:.4f}  R2(-a-mode)={m2:.4f}  mean_R2={0.5*(m1+m2):.4f}  |  "
+              f"MEAN R2_raw(a-mode)={mr1:.4f}  R2_raw(-a-mode)={mr2:.4f}", flush=True)
     print("DONE", flush=True)
